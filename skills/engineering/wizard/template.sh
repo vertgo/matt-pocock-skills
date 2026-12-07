@@ -27,6 +27,52 @@ ENV_FILE="${ENV_FILE:-.env}"
 WRITTEN_ENV=()    # KEYs written to ENV_FILE this run
 WRITTEN_SECRET=() # secret NAMEs set this run
 SKIPPED=()        # things we couldn't do (e.g. gh missing)
+_ENV_IGNORED=0    # set once _ensure_env_ignored has passed
+_TMP=""           # write_env's scratch copy of ENV_FILE, removed on any exit
+
+# The scratch copy holds every value in ENV_FILE, so remove it even when the
+# human hits Ctrl-C mid-write.
+_cleanup() { [[ -n "$_TMP" ]] && rm -f "$_TMP"; _TMP=""; }
+trap _cleanup EXIT
+trap '_cleanup; exit 130' INT TERM
+
+# _ensure_env_ignored makes sure ENV_FILE can never be committed, before any
+# secret is written to it. Inside a git repo it refuses a tracked ENV_FILE and
+# adds an untracked, unignored one to the repo's top-level .gitignore. Outside
+# a repo there is nothing to commit to, so it passes.
+_ensure_env_ignored() {
+  (( _ENV_IGNORED )) && return 0
+  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    _ENV_IGNORED=1; return 0
+  fi
+  if git ls-files --error-unmatch -- "$ENV_FILE" >/dev/null 2>&1; then
+    warn "$ENV_FILE is tracked by git, so secrets written to it would be committed."
+    warn "Untrack it first (git rm --cached \"$ENV_FILE\"), then re-run. Nothing was written."
+    exit 1
+  fi
+  if ! git check-ignore -q -- "$ENV_FILE"; then
+    case "$ENV_FILE" in
+      /*|*..*)
+        warn "$ENV_FILE is not gitignored and sits outside a simple repo path."
+        warn "Add it to .gitignore yourself, then re-run. Nothing was written."
+        exit 1 ;;
+    esac
+    local root entry
+    root=$(git rev-parse --show-toplevel)
+    entry="/$(git rev-parse --show-prefix)${ENV_FILE#./}"
+    if [[ -s "$root/.gitignore" && -n "$(tail -c1 "$root/.gitignore")" ]]; then
+      printf '\n' >> "$root/.gitignore"
+    fi
+    printf '%s\n' "$entry" >> "$root/.gitignore"
+    if ! git check-ignore -q -- "$ENV_FILE"; then
+      warn "Added $entry to .gitignore, but git still doesn't ignore $ENV_FILE"
+      warn "(a later rule probably re-includes it). Fix .gitignore, then re-run. Nothing was written."
+      exit 1
+    fi
+    printf '  %s✓ added%s %s to .gitignore so secrets stay out of git\n' "$GREEN" "$RESET" "$entry"
+  fi
+  _ENV_IGNORED=1
+}
 
 # _clear wipes the terminal so only the current step is on screen. No-op when
 # output isn't a terminal, so piped logs stay readable.
@@ -138,13 +184,14 @@ ask_secret() {
 # line) and sets $KEY. Idempotent. Creates ENV_FILE at mode 0600; writes through
 # a symlink and keeps an existing file's mode.
 write_env() {
-  local key="$1" value="$2" tmp sq="'\\''"
+  local key="$1" value="$2" sq="'\\''"
+  _ensure_env_ignored
   [[ -e "$ENV_FILE" ]] || (umask 077 && : > "$ENV_FILE")
-  tmp=$(mktemp)
-  grep -vE "^${key}=" "$ENV_FILE" > "$tmp" || true
-  printf "%s='%s'\n" "$key" "${value//\'/$sq}" >> "$tmp"
-  cat "$tmp" > "$ENV_FILE"
-  rm -f "$tmp"
+  _TMP=$(mktemp)
+  grep -vE "^${key}=" "$ENV_FILE" > "$_TMP" || true
+  printf "%s='%s'\n" "$key" "${value//\'/$sq}" >> "$_TMP"
+  cat "$_TMP" > "$ENV_FILE"
+  _cleanup
   printf -v "$key" '%s' "$value"
   WRITTEN_ENV+=("$key")
   printf '  %s✓ wrote%s %s → %s\n' "$GREEN" "$RESET" "$key" "$ENV_FILE"
